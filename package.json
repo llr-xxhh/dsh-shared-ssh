@@ -1,0 +1,85 @@
+{
+  "name": "dsh-shared-ssh",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "index.js",
+  "icon": "icon.svg",
+  "engines": {
+    "dsh": ">=0.3.0-rc.3"
+  },
+  "description": "DeepSeek Harness 插件：人与 Agent 共用的交互式终端（SSH / Telnet / 本机终端 / 串口 Console），显示在会话右侧栏，双方操作同一个 PTY 会话。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "engine.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "smoke": "node scripts/roundtrip.mjs"
+  },
+  "dependencies": {
+    "@napi-rs/keyring": "2.1.2",
+    "@serialport/bindings-cpp": "^13.0.1",
+    "serialport": "^13.0.0",
+    "ssh2": "^1.17.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.3",
+    "react": "^19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "author": "Minglink",
+  "homepage": "https://github.com/llr-xxhh/dsh-shared-ssh#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/llr-xxhh/dsh-shared-ssh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/llr-xxhh/dsh-shared-ssh/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "ssh",
+    "terminal",
+    "sftp",
+    "telnet",
+    "serial-console",
+    "xterm",
+    "shared-terminal"
+  ]
+}

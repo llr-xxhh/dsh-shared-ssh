@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-shared-ssh
+      name: 'dsh-shared-ssh'
