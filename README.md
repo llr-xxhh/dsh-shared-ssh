@@ -1,6 +1,6 @@
 # dsh-shared-ssh
 
-DeepSeek Harness 插件：**人与 Agent 共用的交互式终端**，支持 **SSH / Telnet / 本机终端 / 串口 Console**。
+DeepSeek Harness 插件：**Remote Shared Terminal / 远程共享终端** —— 人与 Agent 共用同一个交互式终端，重点支持 **SSH / Telnet / 串口 Console** 远程连接与 **SFTP 文件传输**，也支持本机终端。
 
 - 终端显示在会话**右侧栏**（`sidebar.right` tab），左侧 Harness 对话保留，不会被全屏面板替换。
 - 人与 Agent 操作的是**同一个 PTY 会话**：同一 `cwd`、环境变量、shell 历史、输出与回显；用户在界面上看到的和 Agent 读到的是同一份。
@@ -19,6 +19,17 @@ dsh plugin --profile web add github:llr-xxhh/dsh-shared-ssh
 ```
 
 安装后重启 DeepSeek Harness 加载插件。
+
+## 与 dsh-live-terminal 的区别
+
+本插件不是“把 Agent 本地 shell 命令显示在侧栏”的可视化终端，也不接管 DSH 自带的 shell 调用；核心是**远程共享终端与文件传输**：
+
+- 多协议连接：SSH / Telnet / 串口 Console，以及本机终端；
+- 主机与凭据管理：自动导入 `dsh-ssh` 配置，密码/私钥口令用系统钥匙串加密保存；
+- SSH 会话内置 SFTP 文件管理，并提供 `ssh_file_*` Agent 工具；
+- 人与 Agent 操作同一个 PTY，支持 Telnet/串口设备交互和多会话共享。
+
+只需要查看 Agent 在本机执行的 shell 命令，用 `dsh-live-terminal` 即可；需要远程连接、设备 Console 或 SFTP 文件操作，用本插件。
 
 ## 连接类型
 

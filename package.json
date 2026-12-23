@@ -7,7 +7,7 @@
   "engines": {
     "dsh": ">=0.3.0-rc.3"
   },
-  "description": "DeepSeek Harness 插件：人与 Agent 共用的交互式终端（SSH / Telnet / 本机终端 / 串口 Console），显示在会话右侧栏，双方操作同一个 PTY 会话。",
+  "description": "DeepSeek Harness 插件：Remote Shared Terminal / 远程共享终端，人与 Agent 共用同一个交互式终端，支持 SSH / Telnet / 串口 Console / 本机终端与 SFTP 文件传输，显示在会话右侧栏。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
