@@ -1498,8 +1498,11 @@ export function apply(ctx) {
     let stopped = false
     let baseline = null
     let busy = false
+    let timer = 0
     const poll = async () => {
       if (stopped || busy) return
+      // 页面隐藏时暂停轮询，回到前台立即补一次；无活跃会话时降频到 10s，有会话时保持 1.5s 发现新会话
+      if (typeof document !== 'undefined' && document.hidden) return
       busy = true
       try {
         const response = await fetch(API.sessions)
@@ -1519,8 +1522,19 @@ export function apply(ctx) {
         busy = false
       }
     }
-    const timer = setInterval(poll, 1500)
-    void poll()
-    return () => { stopped = true; clearInterval(timer) }
+    const tick = () => {
+      if (stopped) return
+      void poll()
+      const interval = (baseline === null || baseline.size > 0) ? 1500 : 10_000
+      timer = setTimeout(tick, interval)
+    }
+    const onVisible = () => { if (!document.hidden) void poll() }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    tick()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+    }
   })
 }
