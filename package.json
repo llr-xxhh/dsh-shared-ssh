@@ -1,6 +1,6 @@
 {
   "name": "dsh-shared-ssh",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "type": "module",
   "main": "index.js",
   "icon": "icon.svg",
@@ -44,6 +44,7 @@
   "dependencies": {
     "@napi-rs/keyring": "2.1.2",
     "@serialport/bindings-cpp": "^13.0.1",
+    "node-pty": "^1.1.0",
     "serialport": "^13.0.0",
     "ssh2": "^1.17.0",
     "ws": "^8.18.0"

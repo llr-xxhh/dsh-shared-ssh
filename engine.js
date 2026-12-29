@@ -5,12 +5,12 @@
  * shared by every browser terminal view and by Agent tools. Both sides read the
  * same output stream and write to the same shell, so cwd/env/history/回显 都是同一份。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync, copyFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, posix, resolve as resolvePath } from 'node:path'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { createConnection } from 'node:net'
 import { Entry } from '@napi-rs/keyring'
 import { Client } from 'ssh2'
@@ -25,6 +25,15 @@ const DEFAULT_IDLE_MS = 800
 const DEFAULT_TIMEOUT_MS = 15_000
 const DETACHED_REAP_MS = 30 * 60 * 1000
 const EXITED_REAP_MS = 60 * 1000
+// Agent 工具输出上限：缓冲全量最多 512KiB，直接进模型上下文风险太大，默认只保留尾部。
+const AGENT_OUTPUT_MAX_CHARS = 30_000
+
+/** 截断模型-facing 输出，保留尾部并标注；limit 允许调用方覆盖（1k–200k 字符）。 */
+function capAgentOutput(text, maxChars = AGENT_OUTPUT_MAX_CHARS) {
+  const limit = Math.max(1000, Math.min(200_000, Math.trunc(Number(maxChars) || AGENT_OUTPUT_MAX_CHARS)))
+  if (text.length <= limit) return { text, truncated: false }
+  return { text: '…[输出过长，仅保留尾部 ' + limit + ' 字符，完整内容请用 ssh_file_read 分页查看]…\n' + text.slice(-limit), truncated: true }
+}
 // Console/serial defaults: Cisco and most network gear use 9600 8N1.
 const SERIAL_DEFAULTS = { baudRate: 9600, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' }
 
@@ -85,7 +94,13 @@ function readHostRecords() {
 function writeHostRecords(hosts) {
   const path = ownConfigPath()
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify({ version: 1, hosts }, null, 2) + '\n', 'utf8')
+  const payload = JSON.stringify({ version: 1, hosts }, null, 2) + '\n'
+  // 原子写：先写临时文件再 rename，避免写入中途崩溃留下半截 JSON（凭据配置全损）；
+  // 已有配置先留一份 .bak 兜底。
+  const temp = path + '.tmp'
+  writeFileSync(temp, payload, 'utf8')
+  try { if (existsSync(path)) copyFileSync(path, path + '.bak') } catch { /* 备份失败不阻断保存 */ }
+  renameSync(temp, path)
 }
 
 function summarizeHost(host) {
@@ -180,6 +195,22 @@ function expandLocalPath(value) {
   if (text === '~') return homedir()
   if (text.startsWith('~/') || text.startsWith('~\\')) return join(homedir(), text.slice(2))
   return text
+}
+
+// node-pty 不做 PATH 查找，需要可执行文件完整路径；解析一次并缓存。
+const shellPathCache = new Map()
+function resolveShellPath(shell) {
+  const key = shell.toLowerCase()
+  if (shellPathCache.has(key)) return shellPathCache.get(key)
+  let resolved = shell
+  try {
+    const finder = process.platform === 'win32' ? 'where.exe' : 'which'
+    const out = execFileSync(finder, [shell], { encoding: 'utf8', timeout: 5000, windowsHide: true }).trim()
+    const first = out.split(/\r?\n/).map(s => s.trim()).find(s => s !== '')
+    if (first) resolved = first
+  } catch { /* 找不到则保留裸名，由 spawn 报错 */ }
+  shellPathCache.set(key, resolved)
+  return resolved
 }
 
 function findNoSecretHost(alias) {
@@ -370,11 +401,7 @@ class SharedSession {
     const client = this.client
     this.client = null
     this.stream = null
-    if (!fromStreamClose) {
-      try { client?.end() } catch { /* closed */ }
-    } else {
-      try { client?.end() } catch { /* closed */ }
-    }
+    try { client?.end() } catch { /* closed */ }
     this.manager.scheduleReap(this, EXITED_REAP_MS)
   }
 
@@ -632,8 +659,8 @@ export class SharedSshManager {
 
   /**
    * Local shell on the Host machine (Windows: powershell/cmd, POSIX: bash/sh).
-   * Uses a plain child process with piped stdio; setWindow is a no-op because a
-   * raw pipe is not a PTY. Adequate for interactive commands and script output.
+   * 优先使用 node-pty 真 PTY（Windows 走 winpty：PSReadLine、颜色、TTY 检测都正常；
+   * 本机 conpty 启动失败故不用），node-pty 不可用或启动失败时回退 pipe 模式。
    */
   async connectLocalSession(session, rawHost, auth) {
     const shell = typeof auth.shell === 'string' && auth.shell.trim() !== '' ? auth.shell.trim() : 'powershell'
@@ -642,6 +669,46 @@ export class SharedSshManager {
     const args = shell.toLowerCase() === 'powershell'
       ? ['-NoLogo', '-NoExit', '-NoProfile']
       : shell.toLowerCase() === 'pwsh' ? ['-NoLogo', '-NoExit'] : []
+    let ptyModule = null
+    try { ptyModule = await import('node-pty') } catch { /* 未安装或原生模块不可用，走 pipe 回退 */ }
+    const ptyApi = ptyModule === null ? null : (ptyModule.default ?? ptyModule)
+    if (ptyApi !== null && typeof ptyApi.spawn === 'function') {
+      try {
+        // node-pty 需要可执行文件完整路径（不做 PATH 查找）
+        const shellPath = resolveShellPath(shell)
+        const pty = ptyApi.spawn(shellPath, args, {
+          name: 'xterm-256color',
+          cols: session.cols,
+          rows: session.rows,
+          cwd: homedir(),
+          env: { ...process.env, TERM: 'xterm-256color' },
+          useConpty: false,
+        })
+        session.client = { end: () => { try { pty.kill() } catch { /* closed */ } } }
+        const adapter = {
+          write: data => { try { pty.write(data) } catch { /* closed */ } },
+          setWindow: (rows, cols) => { try { pty.resize(cols, rows) } catch { /* closed */ } },
+          on: (event, handler) => adapter,
+          stderr: undefined,
+          end: () => { try { pty.kill() } catch { /* closed */ } },
+        }
+        session.stream = adapter
+        pty.onData(data => session.pushBuffer(data))
+        pty.onExit(({ exitCode }) => {
+          if (session.state !== 'exited') session.finish(exitCode ?? null, undefined, true)
+        })
+        session.state = 'ready'
+        session.lastActivity = Date.now()
+        return
+      } catch (error) {
+        console.warn('[shared-ssh] node-pty 启动本机终端失败，回退 pipe 模式：', error instanceof Error ? error.message : String(error))
+      }
+    }
+    await this.connectLocalPipeSession(session, args, shell)
+  }
+
+  /** pipe 回退：无真 PTY（无 PSReadLine/TTY），仅保证交互命令可用。 */
+  async connectLocalPipeSession(session, args, shell) {
     const child = spawn(shell, args, {
       cwd: homedir(),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -699,31 +766,37 @@ export class SharedSshManager {
     session.stream = adapter
     const IAC = 255, DO = 253, DONT = 254, WILL = 251, WONT = 252, SB = 250, SE = 240
     let negotiation = null // { buf: [] } while inside IAC SB ... SE
+    let pending = Buffer.alloc(0) // 跨 TCP chunk 的不完整 IAC 序列，留到下一 chunk 拼接后再解析
     const filterIac = buffer => {
       const out = []
       let i = 0
-      const bytes = Buffer.from(buffer)
+      const bytes = Buffer.concat([pending, Buffer.from(buffer)])
       while (i < bytes.length) {
         const b = bytes[i]
         if (negotiation) {
+          if (b === IAC && i + 1 >= bytes.length) break // 末尾 IAC 可能是 SB 结束的半个 IAC SE
           if (b === IAC && bytes[i + 1] === SE) { negotiation = null; i += 2; continue }
           i += 1; continue
         }
         if (b === IAC) {
+          if (i + 1 >= bytes.length) break // 命令字节未到，等下一 chunk
           const cmd = bytes[i + 1]
           if (cmd === DO || cmd === DONT || cmd === WILL || cmd === WONT) {
+            if (i + 2 >= bytes.length) break // 选项字节未到，等下一 chunk
             const opt = bytes[i + 2]
             // Refuse most negotiations; echo (1) and suppress-go-ahead (3) are harmless to accept.
             const reply = cmd === WILL || cmd === DO ? (opt === 1 || opt === 3 ? DO : DONT) : DONT
             try { socket.write(Buffer.from([IAC, reply, opt])) } catch { /* closed */ }
             i += 3; continue
           }
+          if (cmd === IAC) { out.push(IAC); i += 2; continue } // IAC IAC 转义 = 数据字节 255
           if (cmd === SB) { negotiation = { buf: [] }; i += 2; continue }
           i += 2; continue
         }
         out.push(b)
         i += 1
       }
+      pending = Buffer.from(bytes.subarray(i))
       return Buffer.from(out)
     }
     socket.on('data', chunk => {
@@ -999,10 +1072,12 @@ export class SharedSshManager {
     const started = Date.now()
     const result = await this.waitSettle(session, startSeq, idleMs, timeoutMs)
     session.agentSeq = result.endSeq
+    const capped = capAgentOutput(cleanTerminalText(result.text))
     return {
       alias: session.alias,
       sessionId: session.id,
-      output: cleanTerminalText(result.text),
+      output: capped.text,
+      truncated: capped.truncated,
       waitedMs: Date.now() - started,
       timedOut: result.timedOut,
       state: session.state,
@@ -1018,10 +1093,12 @@ export class SharedSshManager {
     if (waitMs > 0) await delay(waitMs)
     const collected = session.textSince(startSeq)
     session.agentSeq = collected.endSeq
+    const capped = capAgentOutput(cleanTerminalText(collected.text))
     return {
       alias: session.alias,
       sessionId: session.id,
-      output: cleanTerminalText(collected.text),
+      output: capped.text,
+      truncated: capped.truncated,
       state: session.state,
     }
   }
@@ -1038,9 +1115,14 @@ export class SharedSshManager {
     }
     const started = Date.now()
     let matched = false
+    let lastSeq = -1
+    let cleaned = ''
     while (true) {
-      const collected = session.textSince(session.agentSeq)
-      const cleaned = cleanTerminalText(collected.text)
+      if (session.seq !== lastSeq) {
+        // 只有出现新输出才重新拼接 + ANSI 清洗，避免等待期间每 60ms 空转全量处理
+        lastSeq = session.seq
+        cleaned = cleanTerminalText(session.textSince(session.agentSeq).text)
+      }
       if (regex !== undefined && regex.test(cleaned)) {
         matched = true
         break
@@ -1051,12 +1133,13 @@ export class SharedSshManager {
     }
     const collected = session.textSince(session.agentSeq)
     session.agentSeq = collected.endSeq
-    const output = cleanTerminalText(collected.text)
-    if (regex !== undefined && regex.test(output)) matched = true
+    const capped = capAgentOutput(cleanTerminalText(collected.text), options.maxChars)
+    if (regex !== undefined && regex.test(capped.text)) matched = true
     return {
       alias: session.alias,
       sessionId: session.id,
-      output,
+      output: capped.text,
+      truncated: capped.truncated,
       matched,
       seq: collected.endSeq,
       state: session.state,

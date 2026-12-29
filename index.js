@@ -182,6 +182,7 @@ function makeTools(manager) {
           alias: { type: 'string', required: true },
           sessionId: { type: 'string', required: true },
           output: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
           waitedMs: { type: 'integer', required: true },
           timedOut: { type: 'boolean', required: true },
           state: { type: 'string', required: true },
@@ -189,6 +190,7 @@ function makeTools(manager) {
       },
       render: (_args, value) => textBlocks(
         `[共享终端 ${value.alias} · ${value.state}] ${value.timedOut ? '[等待超时，命令可能仍在运行，可继续 ssh_term_read]' : '[输出已稳定]'} (${value.waitedMs} ms)\n`
+        + (value.truncated ? '[输出过长，已截断仅保留尾部]\n' : '')
         + (value.output || '(无输出)'),
       ),
     },
@@ -215,11 +217,12 @@ function makeTools(manager) {
           alias: { type: 'string', required: true },
           sessionId: { type: 'string', required: true },
           output: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
           state: { type: 'string', required: true },
         },
       },
       render: (_args, value) => textBlocks(
-        `[共享终端 ${value.alias} · ${value.state}] 已发送输入。\n${value.output || '(等待期间无新输出)'}`,
+        `[共享终端 ${value.alias} · ${value.state}] 已发送输入。${value.truncated ? '（输出过长已截断）' : ''}\n${value.output || '(等待期间无新输出)'}`,
       ),
     },
     async execute(args) {
@@ -230,11 +233,12 @@ function makeTools(manager) {
   const readTool = defineTool({
     name: 'ssh_term_read',
     host: 'explicit',
-    description: '读取共享终端自上次读取以来的新增输出（包含用户在该终端里输入/操作产生的输出）。可带 waitMs 阻塞等待新输出，或带 pattern（JavaScript 正则）等待输出命中后立刻返回。读取后本 Agent 的游标前移；不会影响用户在界面上的显示。',
+    description: '读取共享终端自上次读取以来的新增输出（包含用户在该终端里输入/操作产生的输出）。可带 waitMs 阻塞等待新输出，或带 pattern（JavaScript 正则）等待输出命中后立刻返回。读取后本 Agent 的游标前移；不会影响用户在界面上的显示。输出过长时仅保留尾部（默认 30000 字符，可用 maxChars 调整）。',
     parameters: {
       alias: { type: 'string', required: true, description: '主机别名。' },
       waitMs: { type: 'integer', description: '无命中时最多等待多少毫秒，默认 0（立即返回）。' },
       pattern: { type: 'string', description: '可选正则表达式，输出命中即返回，matched=true。' },
+      maxChars: { type: 'integer', description: '返回输出最多保留多少字符（超出只保留尾部），默认 30000，范围 1000–200000。' },
     },
     output: {
       schema: {
@@ -244,17 +248,18 @@ function makeTools(manager) {
           alias: { type: 'string', required: true },
           sessionId: { type: 'string', required: true },
           output: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
           matched: { type: 'boolean', required: true },
           seq: { type: 'integer', required: true },
           state: { type: 'string', required: true },
         },
       },
       render: (_args, value) => textBlocks(
-        `[共享终端 ${value.alias} · ${value.state}]${value.matched ? ' [已匹配 pattern]' : ''} seq=${value.seq}\n${value.output || '(无新增输出)'}`,
+        `[共享终端 ${value.alias} · ${value.state}]${value.matched ? ' [已匹配 pattern]' : ''}${value.truncated ? ' [输出过长已截断]' : ''} seq=${value.seq}\n${value.output || '(无新增输出)'}`,
       ),
     },
     async execute(args) {
-      return await manager.readOutput(args.alias, { waitMs: args.waitMs, pattern: args.pattern })
+      return await manager.readOutput(args.alias, { waitMs: args.waitMs, pattern: args.pattern, maxChars: args.maxChars })
     },
   })
 

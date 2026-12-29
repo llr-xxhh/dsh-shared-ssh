@@ -37,7 +37,7 @@ dsh plugin --profile web add github:llr-xxhh/dsh-shared-ssh
 | --- | --- | --- |
 | SSH | 密码 / 私钥文件（可带口令）/ ssh-agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent 管道、Pageant） | 地址、端口（默认 22）、用户名、认证方式 |
 | Telnet | 明文远程终端，仅建议可信内网使用 | 地址、端口（默认 23）；账号密码在终端里手动输入 |
-| 本机终端 | 在 DSH 所在电脑上开 Shell | `powershell` / `pwsh` / `cmd` / `bash` / `sh` / `zsh` |
+| 本机终端 | 在 DSH 所在电脑上开 Shell（优先 node-pty 真 PTY，支持 PSReadLine / 颜色 / TTY 检测；不可用时回退 pipe） | `powershell` / `pwsh` / `cmd` / `bash` / `sh` / `zsh` |
 | 串口 Console | 连接 DSH 所在电脑的 COM 口（交换机 / 路由器 / 防火墙配置口） | 串口路径（如 `COM9`）；默认 9600 8N1，可调波特率、数据位、校验位、停止位、流控 |
 
 ## 使用
@@ -86,7 +86,7 @@ SFTP 文件（通过已连接 SSH 会话的 SFTP 通道）：
 - 仅支持直连主机；带 `ProxyJump` / `ProxyCommand` 的主机会在连接时明确报错。
 - 同一主机别名在 Host 侧只有一个共享会话（一对多视图，不区分多个独立终端标签）。
 - SFTP 文件工具仅支持 SSH；Telnet / 本机终端 / 串口只有终端能力。
-- 串口依赖 `serialport` 原生模块。
+- 串口依赖 `serialport` 原生模块；本机终端真 PTY 依赖 `node-pty`（Windows 使用 winpty，macOS/Linux 使用 forkpty），加载失败自动回退 pipe 模式，不影响其他连接类型。
 
 ## 开发与自测
 
