@@ -2,23 +2,35 @@
 
 DeepSeek Harness 插件：**Remote Shared Terminal / 远程共享终端** —— 人与 Agent 共用同一个交互式终端，重点支持 **SSH / Telnet / 串口 Console** 远程连接与 **SFTP 文件传输**，也支持本机终端。
 
+![共享 SSH 终端：左侧 Agent 对话，右侧同一 PTY 终端，输入输出双方实时可见](docs/images/shared-terminal.png)
+
 - 终端显示在会话**右侧栏**（`sidebar.right` tab），左侧 Harness 对话保留，不会被全屏面板替换。
 - 人与 Agent 操作的是**同一个 PTY 会话**：同一 `cwd`、环境变量、shell 历史、输出与回显；用户在界面上看到的和 Agent 读到的是同一份。
 - 主机列表首次自动导入 `dsh-ssh` 的配置（`~/.dsh/dsh-ssh.json`，凭据用系统钥匙串里的 dsh-ssh 主密钥解密）；之后可在右侧栏终端工具栏「＋ 新增 / 管理」直接新增、编辑、删除主机。
 
 ## 安装
 
+**方式一：插件市场（推荐）**
+
+在 DSH 插件市场（dshmarket / 发现页）搜索 `dsh-shared-ssh`，一键安装。
+
+**方式二：预构建包（Windows x64，免构建、含全部依赖）**
+
 ```powershell
-dsh plugin --profile web add dsh-shared-ssh
+dsh plugin --profile web add https://github.com/llr-xxhh/dsh-shared-ssh/releases/download/v0.2.2/dsh-shared-ssh-0.2.2-win-x64.tgz
 ```
 
-把 `web` 换成你实际使用的 profile 名（例如 `desktop`）。也可以直接从 GitHub 安装：
+**方式三：GitHub 源码**
 
 ```powershell
 dsh plugin --profile web add github:llr-xxhh/dsh-shared-ssh
+# 或锁定版本
+dsh plugin --profile web add github:llr-xxhh/dsh-shared-ssh#v0.2.2
 ```
 
-安装后重启 DeepSeek Harness 加载插件。
+源码安装首次需要按提示在 profile 的 `pnpm-workspace.yaml` 配置 `allowBuilds` 构建授权后重试；不想处理构建授权就用方式二。
+
+把 `web` 换成你实际使用的 profile 名（例如 `desktop`）。安装后重启 DeepSeek Harness 加载插件。
 
 ## 与 dsh-live-terminal 的区别
 
