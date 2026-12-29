@@ -11,7 +11,7 @@ import { dirname, join, posix, resolve as resolvePath } from 'node:path'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { spawn, execFileSync } from 'node:child_process'
-import { createConnection } from 'node:net'
+import { createConnection, createServer } from 'node:net'
 import { Entry } from '@napi-rs/keyring'
 import { Client } from 'ssh2'
 import { SerialPort } from 'serialport'
@@ -125,6 +125,16 @@ function summarizeHost(host) {
     } : undefined,
     local: host.auth?.kind === 'local' ? { shell: host.auth.shell || host.host } : undefined,
     telnet: host.auth?.kind === 'telnet' ? { host: host.auth.host || host.host, port: host.auth.port ?? host.port } : undefined,
+    proxyJump: Array.isArray(host.proxyJump) ? host.proxyJump : [],
+    proxy: host.proxy && typeof host.proxy === 'object' && (host.proxy.type === 'socks5' || host.proxy.type === 'http')
+      ? {
+          type: host.proxy.type,
+          host: host.proxy.host,
+          port: host.proxy.port,
+          user: typeof host.proxy.user === 'string' ? host.proxy.user : '',
+          hasPassword: Boolean(host.proxy.password),
+        }
+      : undefined,
     description: host.description,
   }
 }
@@ -197,6 +207,17 @@ function expandLocalPath(value) {
   return text
 }
 
+// 中文 Windows 的系统命令（ipconfig/ping 等）按控制台代码页输出（默认 GBK），
+// 插件统一按 UTF-8 解码会乱码。本机终端启动后自动 chcp 65001，让全链路都是 UTF-8。
+// 仅 Windows 的 cmd/PowerShell 需要；用户可随时手动 chcp 936 切回。
+function initLocalCodePage(session, shell) {
+  if (process.platform !== 'win32') return
+  if (!/^(powershell|pwsh|cmd)$/i.test(shell)) return
+  setTimeout(() => {
+    try { session.stream?.write('chcp 65001\r') } catch { /* closed */ }
+  }, 600)
+}
+
 // node-pty 不做 PATH 查找，需要可执行文件完整路径；解析一次并缓存。
 const shellPathCache = new Map()
 function resolveShellPath(shell) {
@@ -216,11 +237,8 @@ function resolveShellPath(shell) {
 function findNoSecretHost(alias) {
   const host = readHostRecords().find(item => item.alias === alias)
   if (host === undefined) throw new Error(`找不到主机别名：${alias}（可在右侧栏「管理」中添加）`)
-  if (host.proxyJump && Array.isArray(host.proxyJump) && host.proxyJump.length > 0) {
-    throw new Error(`主机 ${alias} 配置了 ProxyJump，当前共享终端暂只支持直连主机`)
-  }
   if (typeof host.proxyCommand === 'string' && host.proxyCommand.trim() !== '') {
-    throw new Error(`主机 ${alias} 配置了 ProxyCommand，当前共享终端暂只支持直连主机`)
+    throw new Error(`主机 ${alias} 配置了 ProxyCommand，暂不支持；请改用跳板机或代理设置`)
   }
   const kind = host.auth && typeof host.auth === 'object' ? host.auth.kind : 'password'
   const needsUser = kind !== 'serial' && kind !== 'local' && kind !== 'telnet'
@@ -278,6 +296,283 @@ function explainSshError(error, host, port) {
   return message
 }
 
+/** 解析主机认证信息（解密密码/私钥口令），供会话、跳板机、批量共用。 */
+function buildConnectAuth(alias, auth) {
+  const connectAuth = {}
+  let password
+  if (auth.kind === 'password') {
+    password = decryptDshSshSecret(auth.password, `host:${alias}:password`)
+    connectAuth.password = password
+  } else if (auth.kind === 'key') {
+    let privateKey
+    if (typeof auth.privateKey === 'string' && auth.privateKey.trim() !== '') {
+      privateKey = decryptDshSshSecret(auth.privateKey, `host:${alias}:private-key`)
+    } else if (typeof auth.keyPath === 'string' && auth.keyPath.trim() !== '') {
+      const keyPath = expandLocalPath(auth.keyPath)
+      if (!existsSync(keyPath)) throw new Error(`主机 ${alias} 的私钥文件不存在：${keyPath}`)
+      try { privateKey = readFileSync(keyPath, 'utf8') } catch (error) {
+        throw new Error(`无法读取主机 ${alias} 的私钥文件：${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else {
+      throw new Error(`主机 ${alias} 使用密钥认证，但没有配置 keyPath 或 privateKey`)
+    }
+    connectAuth.privateKey = privateKey
+    if (typeof auth.passphrase === 'string' || (auth.passphrase && typeof auth.passphrase === 'object')) {
+      try {
+        const passphrase = decryptDshSshSecret(auth.passphrase, `host:${alias}:passphrase`)
+        if (passphrase !== '') connectAuth.passphrase = passphrase
+      } catch (error) {
+        throw new Error(`无法解密主机 ${alias} 的私钥口令：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  } else if (auth.kind === 'agent') {
+    const configured = typeof auth.agentPath === 'string' ? auth.agentPath.trim() : ''
+    let agent = configured === '' ? (process.env.SSH_AUTH_SOCK ?? '') : expandLocalPath(configured)
+    if (agent === '' && process.platform === 'win32') agent = '\\\\.\\pipe\\openssh-ssh-agent'
+    if (agent === '') throw new Error(`主机 ${alias} 使用 ssh-agent 认证，但没有可用的 SSH_AUTH_SOCK 或 agentPath`)
+    connectAuth.agent = agent
+  } else {
+    throw new Error(`主机 ${alias} 的认证方式 ${String(auth.kind)} 暂不支持`)
+  }
+  return { connectAuth, password }
+}
+
+function connectSshClient(rawHost, connectAuth, extra = {}) {
+  return new Promise((resolve, reject) => {
+    const client = new Client()
+    let settled = false
+    const fail = error => {
+      if (settled) return
+      settled = true
+      try { client.end() } catch { /* closed */ }
+      reject(error instanceof Error ? error : new Error(String(error)))
+    }
+    client.on('ready', () => {
+      if (settled) return
+      settled = true
+      resolve(client)
+    })
+    client.on('keyboard-interactive', (_name, _instructions, _language, prompts, finish) => {
+      finish(prompts.map(() => connectAuth.password ?? ''))
+    })
+    client.on('error', error => { if (!settled) fail(error) })
+    client.on('close', () => { if (!settled) fail(new Error('SSH 连接在就绪前已关闭')) })
+    try {
+      client.connect({
+        host: rawHost.host,
+        port: rawHost.port,
+        username: rawHost.user,
+        ...connectAuth,
+        tryKeyboard: typeof connectAuth.password === 'string',
+        readyTimeout: 15_000,
+        keepaliveInterval: 15_000,
+        keepaliveCountMax: 4,
+        hostVerifier: () => true,
+        ...extra,
+      })
+    } catch (error) {
+      fail(error)
+    }
+  })
+}
+
+/** 带缓冲的字节读取器：先 pause socket，按需读取精确字节数。 */
+function createSocketReader(sock) {
+  sock.pause()
+  let buffer = Buffer.alloc(0)
+  const waiters = []
+  const flush = () => {
+    while (waiters.length > 0) {
+      const waiter = waiters[0]
+      if (buffer.length < waiter.need) break
+      const out = buffer.subarray(0, waiter.need)
+      buffer = buffer.subarray(waiter.need)
+      waiters.shift()
+      waiter.resolve(out)
+    }
+  }
+  const onReadable = () => {
+    let chunk
+    while ((chunk = sock.read()) !== null) {
+      buffer = Buffer.concat([buffer, chunk])
+    }
+    flush()
+  }
+  const onError = error => {
+    while (waiters.length > 0) waiters.shift().reject(error instanceof Error ? error : new Error(String(error)))
+  }
+  const onClose = () => {
+    while (waiters.length > 0) waiters.shift().reject(new Error('代理连接已关闭'))
+  }
+  sock.on('readable', onReadable)
+  sock.on('error', onError)
+  sock.on('close', onClose)
+  return {
+    read(need) {
+      return new Promise((resolve, reject) => {
+        waiters.push({ need, resolve, reject })
+        onReadable()
+      })
+    },
+    cleanup() {
+      sock.removeListener('readable', onReadable)
+      sock.removeListener('error', onError)
+      sock.removeListener('close', onClose)
+      if (buffer.length > 0) sock.unshift(buffer)
+      buffer = Buffer.alloc(0)
+    },
+  }
+}
+
+function waitTcpConnect(sock) {
+  return new Promise((resolve, reject) => {
+    sock.once('connect', resolve)
+    sock.once('error', reject)
+  })
+}
+
+async function openSocks5Proxy(proxy, password, targetHost, targetPort) {
+  const sock = createConnection({ host: proxy.host, port: proxy.port })
+  await waitTcpConnect(sock)
+  const reader = createSocketReader(sock)
+  try {
+    const wantsAuth = typeof proxy.user === 'string' && proxy.user !== '' && typeof password === 'string' && password !== ''
+    sock.write(Buffer.from(wantsAuth ? [5, 2, 0, 2] : [5, 1, 0]))
+    const greeting = await reader.read(2)
+    if (greeting[0] !== 5) throw new Error('SOCKS5 代理响应无效')
+    if (greeting[1] === 2) {
+      const u = Buffer.from(proxy.user || '', 'utf8')
+      const p = Buffer.from(password || '', 'utf8')
+      if (u.length > 255 || p.length > 255) throw new Error('SOCKS5 代理用户名或密码过长')
+      sock.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([p.length]), p]))
+      const authReply = await reader.read(2)
+      if (authReply[0] !== 1 || authReply[1] !== 0) throw new Error('SOCKS5 代理认证失败')
+    } else if (greeting[1] !== 0) {
+      throw new Error('SOCKS5 代理不支持当前认证方式')
+    }
+    const hostBuf = Buffer.from(targetHost, 'utf8')
+    if (hostBuf.length > 255) throw new Error('目标主机名过长')
+    sock.write(Buffer.concat([Buffer.from([5, 1, 0, 3, hostBuf.length]), hostBuf, Buffer.from([targetPort >> 8, targetPort & 0xff])]))
+    const head = await reader.read(4)
+    if (head[0] !== 5) throw new Error('SOCKS5 代理响应无效')
+    if (head[1] !== 0) throw new Error(`SOCKS5 代理连接目标失败（code ${head[1]}）`)
+    let addrLen = 0
+    if (head[3] === 1) addrLen = 4
+    else if (head[3] === 3) {
+      const lenByte = await reader.read(1)
+      addrLen = lenByte[0]
+    } else if (head[3] === 4) addrLen = 16
+    else throw new Error('SOCKS5 代理返回了无效的地址类型')
+    await reader.read(addrLen + 2)
+    reader.cleanup()
+    sock.resume()
+    return sock
+  } catch (error) {
+    reader.cleanup()
+    try { sock.destroy() } catch { /* closed */ }
+    throw error
+  }
+}
+
+function openHttpConnectProxy(proxy, password, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection({ host: proxy.host, port: proxy.port })
+    let settled = false
+    let received = Buffer.alloc(0)
+    const fail = error => {
+      if (settled) return
+      settled = true
+      sock.removeAllListeners()
+      try { sock.destroy() } catch { /* closed */ }
+      reject(error instanceof Error ? error : new Error(String(error)))
+    }
+    const timer = setTimeout(() => fail(new Error('HTTP 代理握手超时')), 15_000)
+    sock.on('error', error => { clearTimeout(timer); fail(error) })
+    sock.on('close', () => { clearTimeout(timer); if (!settled) fail(new Error('HTTP 代理连接已关闭')) })
+    sock.once('connect', () => {
+      const lines = [`CONNECT ${targetHost}:${targetPort} HTTP/1.1`, `Host: ${targetHost}:${targetPort}`, 'Proxy-Connection: Keep-Alive']
+      if (typeof proxy.user === 'string' && proxy.user !== '') {
+        const token = Buffer.from(proxy.user + ':' + (password || ''), 'utf8').toString('base64')
+        lines.push('Proxy-Authorization: Basic ' + token)
+      }
+      sock.write(lines.join('\r\n') + '\r\n\r\n')
+    })
+    const onData = chunk => {
+      received = Buffer.concat([received, chunk])
+      const idx = received.indexOf('\r\n\r\n')
+      if (idx < 0) return
+      sock.removeListener('data', onData)
+      const headerText = received.subarray(0, idx).toString('utf8')
+      const rest = received.subarray(idx + 4)
+      const statusLine = headerText.split('\r\n')[0] || ''
+      if (!/^HTTP\/\d(\.\d)?\s+200/.test(statusLine)) {
+        clearTimeout(timer)
+        fail(new Error('HTTP 代理 CONNECT 失败：' + statusLine))
+        return
+      }
+      clearTimeout(timer)
+      settled = true
+      sock.removeListener('error', reject)
+      if (rest.length > 0) sock.unshift(rest)
+      sock.resume()
+      resolve(sock)
+    }
+    sock.on('data', onData)
+  })
+}
+
+function openProxyTunnel(alias, proxy, targetHost, targetPort) {
+  const password = proxy.password ? decryptDshSshSecret(proxy.password, `host:${alias}:proxy-password`) : ''
+  if (proxy.type === 'http') return openHttpConnectProxy(proxy, password, targetHost, targetPort)
+  return openSocks5Proxy(proxy, password, targetHost, targetPort)
+}
+
+/** 建立 SSH 客户端（支持 ProxyJump 跳板链 + SOCKS5/HTTP 代理）。返回最终 client 与清理函数。 */
+async function openSshClient(alias, rawHost) {
+  const jumps = Array.isArray(rawHost.proxyJump) ? rawHost.proxyJump : []
+  let sock
+  let proxySocket
+  const jumpClients = []
+  const proxy = rawHost.proxy
+  if (proxy && (proxy.type === 'socks5' || proxy.type === 'http')) {
+    const first = jumps.length > 0 ? findNoSecretHost(jumps[0]) : rawHost
+    proxySocket = await openProxyTunnel(alias, proxy, first.host, first.port)
+    sock = proxySocket
+  }
+  for (let i = 0; i < jumps.length; i += 1) {
+    const jumpAlias = jumps[i]
+    const jumpRaw = findNoSecretHost(jumpAlias)
+    const jumpKind = jumpRaw.auth?.kind ?? 'password'
+    if (!['password', 'key', 'agent'].includes(jumpKind)) throw new Error(`跳板机 ${jumpAlias} 不是 SSH 主机`)
+    const jumpAuth = buildConnectAuth(jumpAlias, jumpRaw.auth ?? { kind: 'password' })
+    const jumpClient = await connectSshClient(jumpRaw, jumpAuth.connectAuth, { sock })
+    jumpClients.push(jumpClient)
+    const nextRaw = i + 1 < jumps.length ? findNoSecretHost(jumps[i + 1]) : rawHost
+    sock = await new Promise((resolve, reject) => {
+      jumpClient.forwardOut('127.0.0.1', 0, nextRaw.host, nextRaw.port, (error, channel) => {
+        if (error) reject(new Error(`跳板机 ${jumpAlias} 转发至 ${nextRaw.host}:${nextRaw.port} 失败：${error.message}`))
+        else resolve(channel)
+      })
+    })
+  }
+  const authInfo = buildConnectAuth(alias, rawHost.auth ?? { kind: 'password' })
+  let client
+  try {
+    client = await connectSshClient(rawHost, authInfo.connectAuth, { sock })
+  } catch (error) {
+    for (const jump of jumpClients) { try { jump.end() } catch { /* closed */ } }
+    if (proxySocket) { try { proxySocket.destroy() } catch { /* closed */ } }
+    throw error
+  }
+  const cleanup = () => {
+    for (const jump of jumpClients) { try { jump.end() } catch { /* closed */ } }
+    if (proxySocket) { try { proxySocket.destroy() } catch { /* closed */ } }
+  }
+  client.on('close', cleanup)
+  client.on('error', () => { /* handled by caller; cleanup on close */ })
+  return { client, cleanup, password: authInfo.password }
+}
+
 function bytesOf(text) {
   return Buffer.byteLength(text, 'utf8')
 }
@@ -305,6 +600,7 @@ class SharedSession {
     this.reapTimer = null
     this.readyPromise = null
     this.closing = false
+    this.jumpCleanup = null
   }
 
   get attachedCount() {
@@ -402,6 +698,9 @@ class SharedSession {
     this.client = null
     this.stream = null
     try { client?.end() } catch { /* closed */ }
+    try { this.jumpCleanup?.() } catch { /* ignore */ }
+    this.jumpCleanup = null
+    try { this.manager.closeTunnelsFor?.(this.alias) } catch { /* ignore */ }
     this.manager.scheduleReap(this, EXITED_REAP_MS)
   }
 
@@ -422,6 +721,7 @@ class SharedSession {
 export class SharedSshManager {
   constructor() {
     this.sessions = new Map()
+    this.tunnels = new Map()
     this.disposed = false
   }
 
@@ -455,6 +755,54 @@ export class SharedSshManager {
     const user = typeof input.user === 'string' ? input.user.trim() : ''
     if (!noUser && (user === '' || /\s/.test(user))) throw new Error('请填写登录用户名')
     const description = typeof input.description === 'string' && input.description.trim() !== '' ? input.description.trim() : undefined
+    const rawJumps = Array.isArray(input.proxyJump)
+      ? input.proxyJump
+      : (typeof input.proxyJump === 'string' ? input.proxyJump.split(/[\s,，;；]+/) : [])
+    const proxyJump = [...new Set(rawJumps.map(value => String(value).trim()).filter(Boolean))]
+    if (proxyJump.length > 8) throw new Error('跳板机最多 8 跳')
+    for (const jumpAlias of proxyJump) {
+      if (jumpAlias === alias) throw new Error('跳板机不能是当前主机自己')
+      const jump = records.find(item => item.alias === jumpAlias)
+      if (jump === undefined) throw new Error(`找不到跳板机别名：${jumpAlias}`)
+      if (!['password', 'key', 'agent'].includes(jump.auth?.kind ?? 'password')) throw new Error(`跳板机 ${jumpAlias} 不是 SSH 主机，不能作为跳板`)
+    }
+    {
+      const visiting = new Set([alias])
+      let cursor = [...proxyJump]
+      while (cursor.length > 0) {
+        const next = []
+        for (const jumpAlias of cursor) {
+          if (visiting.has(jumpAlias)) throw new Error('跳板机配置存在循环依赖')
+          visiting.add(jumpAlias)
+          const jump = records.find(item => item.alias === jumpAlias)
+          if (jump && Array.isArray(jump.proxyJump)) next.push(...jump.proxyJump)
+        }
+        cursor = next
+      }
+    }
+    const proxyType = ['socks5', 'http'].includes(input.proxyType) ? input.proxyType : 'none'
+    let proxy
+    if (proxyType !== 'none') {
+      const proxyHost = typeof input.proxyHost === 'string' ? input.proxyHost.trim() : ''
+      if (proxyHost === '' || /\s/.test(proxyHost)) throw new Error('请填写有效的代理主机地址')
+      const proxyPort = Number(input.proxyPort)
+      if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error('代理端口必须是 1–65535 的整数')
+      const proxyUser = typeof input.proxyUser === 'string' ? input.proxyUser.trim() : ''
+      const proxyPasswordInput = typeof input.proxyPassword === 'string' ? input.proxyPassword : ''
+      let proxyPasswordEnvelope
+      if (proxyPasswordInput !== '') {
+        proxyPasswordEnvelope = encryptDshSshSecret(proxyPasswordInput, `host:${alias}:proxy-password`)
+      } else if (existing?.proxy?.password && existing.proxy.type === proxyType && existing.proxy.host === proxyHost && existing.proxy.port === proxyPort) {
+        proxyPasswordEnvelope = existing.proxy.password
+      }
+      proxy = {
+        type: proxyType,
+        host: proxyHost,
+        port: proxyPort,
+        ...(proxyUser === '' ? {} : { user: proxyUser }),
+        ...(proxyPasswordEnvelope === undefined ? {} : { password: proxyPasswordEnvelope }),
+      }
+    }
 
     const records = readHostRecords()
     const index = records.findIndex(item => item.alias === alias)
@@ -530,8 +878,12 @@ export class SharedSshManager {
       createdAt: existing?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
       ...(description === undefined ? {} : { description }),
+      ...(proxyJump.length === 0 ? {} : { proxyJump }),
+      ...(proxy === undefined ? {} : { proxy }),
     }
     if (description === undefined) delete record.description
+    if (proxyJump.length === 0) delete record.proxyJump
+    if (proxy === undefined) delete record.proxy
     if (index >= 0) records[index] = record
     else records.push(record)
     writeHostRecords(records)
@@ -699,6 +1051,7 @@ export class SharedSshManager {
         })
         session.state = 'ready'
         session.lastActivity = Date.now()
+        initLocalCodePage(session, shell)
         return
       } catch (error) {
         console.warn('[shared-ssh] node-pty 启动本机终端失败，回退 pipe 模式：', error instanceof Error ? error.message : String(error))
@@ -737,6 +1090,7 @@ export class SharedSshManager {
         settled = true
         session.state = 'ready'
         session.lastActivity = Date.now()
+        initLocalCodePage(session, shell)
         resolve()
       })
       child.on('error', onError)
@@ -837,45 +1191,15 @@ export class SharedSshManager {
       await this.connectTelnetSession(session, rawHost, auth)
       return
     }
-    const connectAuth = {}
-    let password
-    if (auth.kind === 'password') {
-      password = decryptDshSshSecret(auth.password, `host:${session.alias}:password`)
-      connectAuth.password = password
-    } else if (auth.kind === 'key') {
-      let privateKey
-      if (typeof auth.privateKey === 'string' && auth.privateKey.trim() !== '') {
-        privateKey = decryptDshSshSecret(auth.privateKey, `host:${session.alias}:private-key`)
-      } else if (typeof auth.keyPath === 'string' && auth.keyPath.trim() !== '') {
-        const keyPath = expandLocalPath(auth.keyPath)
-        if (!existsSync(keyPath)) throw new Error(`主机 ${session.alias} 的私钥文件不存在：${keyPath}`)
-        try { privateKey = readFileSync(keyPath, 'utf8') } catch (error) {
-          throw new Error(`无法读取主机 ${session.alias} 的私钥文件：${error instanceof Error ? error.message : String(error)}`)
-        }
-      } else {
-        throw new Error(`主机 ${session.alias} 使用密钥认证，但没有配置 keyPath 或 privateKey`)
-      }
-      connectAuth.privateKey = privateKey
-      if (typeof auth.passphrase === 'string' || (auth.passphrase && typeof auth.passphrase === 'object')) {
-        try {
-          const passphrase = decryptDshSshSecret(auth.passphrase, `host:${session.alias}:passphrase`)
-          if (passphrase !== '') connectAuth.passphrase = passphrase
-        } catch (error) {
-          throw new Error(`无法解密主机 ${session.alias} 的私钥口令：${error instanceof Error ? error.message : String(error)}`)
-        }
-      }
-    } else if (auth.kind === 'agent') {
-      const configured = typeof auth.agentPath === 'string' ? auth.agentPath.trim() : ''
-      let agent = configured === '' ? (process.env.SSH_AUTH_SOCK ?? '') : expandLocalPath(configured)
-      if (agent === '' && process.platform === 'win32') agent = '\\\\.\\pipe\\openssh-ssh-agent'
-      if (agent === '') throw new Error(`主机 ${session.alias} 使用 ssh-agent 认证，但没有可用的 SSH_AUTH_SOCK 或 agentPath`)
-      connectAuth.agent = agent
-    } else {
-      throw new Error(`主机 ${session.alias} 的认证方式 ${String(auth.kind)} 暂不支持`)
+    let opened
+    try {
+      opened = await openSshClient(session.alias, rawHost)
+    } catch (error) {
+      throw new Error(explainSshError(error, rawHost.host, rawHost.port))
     }
-
-    const client = new Client()
+    const client = opened.client
     session.client = client
+    session.jumpCleanup = opened.cleanup
     let settled = false
     await new Promise((resolve, reject) => {
       const fail = (error) => {
@@ -884,41 +1208,36 @@ export class SharedSshManager {
         try { client.end() } catch { /* closed */ }
         reject(new Error(explainSshError(error, rawHost.host, rawHost.port)))
       }
-      client.on('ready', () => {
-        client.shell(
-          { term: 'xterm-256color', cols: session.cols, rows: session.rows },
-          (error, stream) => {
-            if (error) {
-              fail(error)
-              return
-            }
-            if (settled) {
-              try { stream.close() } catch { /* closed */ }
-              return
-            }
-            settled = true
-            session.stream = stream
-            session.state = 'ready'
-            session.lastActivity = Date.now()
-            stream.on('data', (chunk) => {
-              session.pushBuffer(chunk)
-            })
-            stream.stderr?.on('data', (chunk) => {
-              session.pushBuffer(chunk)
-            })
-            stream.on('close', (code) => {
-              session.finish(code ?? null, undefined, true)
-            })
-            stream.on('error', (streamError) => {
-              session.finish(null, streamError instanceof Error ? streamError.message : String(streamError), true)
-            })
-            resolve()
-          },
-        )
-      })
-      client.on('keyboard-interactive', (_name, _instructions, _language, prompts, finish) => {
-        finish(prompts.map(() => password ?? ''))
-      })
+      client.shell(
+        { term: 'xterm-256color', cols: session.cols, rows: session.rows },
+        (error, stream) => {
+          if (error) {
+            fail(error)
+            return
+          }
+          if (settled) {
+            try { stream.close() } catch { /* closed */ }
+            return
+          }
+          settled = true
+          session.stream = stream
+          session.state = 'ready'
+          session.lastActivity = Date.now()
+          stream.on('data', (chunk) => {
+            session.pushBuffer(chunk)
+          })
+          stream.stderr?.on('data', (chunk) => {
+            session.pushBuffer(chunk)
+          })
+          stream.on('close', (code) => {
+            session.finish(code ?? null, undefined, true)
+          })
+          stream.on('error', (streamError) => {
+            session.finish(null, streamError instanceof Error ? streamError.message : String(streamError), true)
+          })
+          resolve()
+        },
+      )
       client.on('error', (error) => {
         if (!settled) fail(error)
         else session.finish(null, error instanceof Error ? error.message : String(error), false)
@@ -927,21 +1246,6 @@ export class SharedSshManager {
         if (!settled) fail(new Error('SSH 连接在打开终端前已关闭'))
         else if (session.state !== 'exited') session.finish(null, 'SSH 连接已关闭', true)
       })
-      try {
-        client.connect({
-          host: rawHost.host,
-          port: rawHost.port,
-          username: rawHost.user,
-          ...connectAuth,
-          tryKeyboard: auth.kind === 'password',
-          readyTimeout: 10_000,
-          keepaliveInterval: 15_000,
-          keepaliveCountMax: 4,
-          hostVerifier: () => true,
-        })
-      } catch (error) {
-        fail(error)
-      }
     })
   }
 
@@ -1282,6 +1586,203 @@ export class SharedSshManager {
     }
   }
 
+  async writeRemoteFile(alias, remotePath, content) {
+    if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程文件路径')
+    const buffer = Buffer.from(String(content ?? ''), 'utf8')
+    if (buffer.length > 1024 * 1024) throw new Error('文件内容超过 1 MB 限制，请用下载 / 上传方式修改')
+    const { sftp } = await this.openSftp(alias)
+    try {
+      const path = await this.provideRemotePath(sftp, remotePath)
+      const attrs = await this.sftpStat(sftp, path)
+      if (typeof attrs.isDirectory === 'function' && attrs.isDirectory()) throw new Error('目标路径是目录，不能作为文件写入')
+      let backup = null
+      try {
+        const original = await new Promise((resolve, reject) => {
+          sftp.readFile(path, (error, data) => error ? reject(error) : resolve(data))
+        })
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+        const backupPath = `${path}.bak-${stamp}`
+        await new Promise((resolve, reject) => {
+          sftp.writeFile(backupPath, original, error => error ? reject(error) : resolve())
+        })
+        backup = backupPath
+      } catch { /* 备份失败不阻断保存 */ }
+      await new Promise((resolve, reject) => {
+        sftp.writeFile(path, buffer, error => error ? reject(new Error(`写入远程文件失败：${error.message}`)) : resolve())
+      })
+      return { alias, path, bytes: buffer.length, backup }
+    } finally {
+      await this.closeSftp(sftp)
+    }
+  }
+
+  async listBackups(alias, remotePath) {
+    if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程文件路径')
+    const { sftp } = await this.openSftp(alias)
+    try {
+      const path = await this.provideRemotePath(sftp, remotePath)
+      const dir = posix.dirname(path)
+      const base = posix.basename(path)
+      const raw = await new Promise((resolve, reject) => {
+        sftp.readdir(dir, (error, list) => error ? reject(new Error(`读取远程目录失败：${error.message}`)) : resolve(list))
+      })
+      const backups = raw
+        .filter(item => item.filename.startsWith(base + '.bak-'))
+        .map(item => ({
+          name: item.filename,
+          path: posix.join(dir, item.filename),
+          size: typeof item.attrs?.size === 'number' ? item.attrs.size : 0,
+          mtime: typeof item.attrs?.mtime === 'number' ? item.attrs.mtime : 0,
+        }))
+        .sort((a, b) => b.mtime - a.mtime || b.name.localeCompare(a.name))
+      return { alias, path, backups }
+    } finally {
+      await this.closeSftp(sftp)
+    }
+  }
+
+  async uploadChunk(alias, remotePath, offset, buffer) {
+    if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程目标路径')
+    const start = Number(offset)
+    if (!Number.isInteger(start) || start < 0) throw new Error('offset 必须是非负整数')
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('缺少分块数据')
+    if (buffer.length > 8 * 1024 * 1024) throw new Error('单个分块不能超过 8 MB')
+    const { sftp } = await this.openSftp(alias)
+    try {
+      const target = await this.provideRemotePath(sftp, remotePath, true)
+      let exists = false
+      let attrs = null
+      try {
+        attrs = await this.sftpStat(sftp, target)
+        exists = true
+        if (typeof attrs.isDirectory === 'function' && attrs.isDirectory()) throw new Error('目标路径是目录')
+      } catch (error) {
+        if (exists) throw error
+      }
+      if (exists && start > (attrs.size ?? 0)) throw new Error(`续传偏移量 ${start} 超过远端文件大小 ${attrs.size ?? 0}，请重新上传`)
+      // offset=0 视为全新上传，用 'w' 先截断，避免覆盖更小文件时残留旧文件尾部字节
+      const openFlags = start === 0 ? 'w' : (exists ? 'r+' : 'w')
+      const handle = await new Promise((resolve, reject) => {
+        sftp.open(target, openFlags, (error, h) => error ? reject(new Error(`打开远程文件失败：${error.message}`)) : resolve(h))
+      })
+      try {
+        await new Promise((resolve, reject) => {
+          handle.write(buffer, 0, buffer.length, start, error => error ? reject(new Error(`写入分块失败：${error.message}`)) : resolve())
+        })
+      } finally {
+        await new Promise(resolve => handle.close(() => resolve()))
+      }
+      const newAttrs = await this.sftpStat(sftp, target)
+      return { alias, path: target, written: buffer.length, offset: start, size: newAttrs.size ?? 0 }
+    } finally {
+      await this.closeSftp(sftp)
+    }
+  }
+
+  async ensureRemoteDir(alias, remotePath) {
+    if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程目录路径')
+    const { sftp } = await this.openSftp(alias)
+    try {
+      const path = await this.provideRemotePath(sftp, remotePath, true)
+      const absolute = path.startsWith('/')
+      const segments = path.split('/').filter(Boolean)
+      let current = absolute ? '' : '.'
+      for (const segment of segments) {
+        current = current === '' ? '/' + segment : (current === '.' ? segment : current + '/' + segment)
+        let exists = false
+        try {
+          await this.sftpStat(sftp, current)
+          exists = true
+        } catch { exists = false }
+        if (exists) continue
+        await new Promise((resolve, reject) => {
+          sftp.mkdir(current, error => error ? reject(new Error(`创建远程目录 ${current} 失败：${error.message}`)) : resolve())
+        })
+      }
+      return { alias, path }
+    } finally {
+      await this.closeSftp(sftp)
+    }
+  }
+
+  // 单次 SSH 连接完成路径校验、tar 可用性检查与流式打包。
+  // 返回的 writeTo(outStream) 监听 HTTP 响应关闭/错误：浏览器中途取消下载会立即销毁 tar 流并关闭 SSH 连接，
+  // 不会遗留远端 tar 进程或悬空 SSH 连接。
+  async openDirTarDownload(alias, remotePath) {
+    if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程目录路径')
+    const rawHost = findNoSecretHost(alias)
+    const kind = rawHost.auth?.kind ?? 'password'
+    if (!['password', 'key', 'agent'].includes(kind)) throw new Error(`主机 ${alias} 不是 SSH 主机，无法打包下载目录`)
+    const { client } = await openSshClient(alias, rawHost)
+    try {
+      const sftp = await new Promise((resolve, reject) => {
+        client.sftp((error, channel) => error ? reject(new Error('打开 SFTP 通道失败：' + error.message)) : resolve(channel))
+      })
+      let path
+      try {
+        path = await this.provideRemotePath(sftp, remotePath)
+        const attrs = await this.sftpStat(sftp, path)
+        const isDir = typeof attrs.isDirectory === 'function' ? attrs.isDirectory() : Boolean(attrs.mode & 0o040000)
+        if (!isDir) throw new Error('目标路径不是目录')
+      } finally {
+        try { sftp.end() } catch { /* closed */ }
+      }
+      const check = await new Promise((resolve) => {
+        client.exec('command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && echo DSH_TAR_OK', (error, stream) => {
+          if (error) { resolve({ ok: false }); return }
+          let text = ''
+          stream.on('data', chunk => { text += chunk.toString('utf8') })
+          stream.on('close', () => resolve({ ok: text.includes('DSH_TAR_OK') }))
+          stream.on('error', () => resolve({ ok: false }))
+        })
+      })
+      if (!check.ok) throw new Error('远端缺少 tar / gzip 命令，无法打包下载目录')
+
+      const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'"
+      const filename = (posix.basename(path) || 'archive') + '.tar.gz'
+      const writeTo = outStream => new Promise((resolve, reject) => {
+        let settled = false
+        let stream = null
+        const finish = (error) => {
+          if (settled) return
+          settled = true
+          outStream.off('close', onOutClose)
+          outStream.off('error', onOutError)
+          try { if (stream) stream.unpipe(outStream) } catch { /* ignore */ }
+          if (error && stream) { try { stream.destroy() } catch { /* ignore */ } }
+          try { client.end() } catch { /* closed */ }
+          if (error) reject(error)
+          else resolve({ ok: true })
+        }
+        const onOutClose = () => {
+          if (outStream.writableEnded || outStream.writableFinished) return
+          finish(new Error('客户端已取消目录下载'))
+        }
+        const onOutError = err => finish(err)
+        outStream.on('close', onOutClose)
+        outStream.on('error', onOutError)
+        client.exec('tar -czf - -C ' + quote(path) + ' .', (error, execStream) => {
+          if (error) { finish(new Error('远端 tar 执行失败：' + error.message)); return }
+          if (settled) { try { execStream.close() } catch { /* closed */ } return }
+          stream = execStream
+          let stderr = ''
+          stream.stderr.on('data', chunk => { if (stderr.length < 4000) stderr += chunk.toString('utf8') })
+          stream.on('error', streamError => finish(streamError))
+          stream.on('close', code => {
+            if (settled) return
+            if (code === 0) finish(null)
+            else finish(new Error('远端打包失败（exit=' + code + '）：' + stderr.trim()))
+          })
+          stream.pipe(outStream, { end: false })
+        })
+      })
+      return { alias, path, filename, writeTo }
+    } catch (error) {
+      try { client.end() } catch { /* closed */ }
+      throw error
+    }
+  }
+
   async mkdirRemote(alias, remotePath) {
     if (typeof remotePath !== 'string' || remotePath.trim() === '') throw new Error('缺少远程目录路径')
     const { sftp } = await this.openSftp(alias)
@@ -1326,6 +1827,178 @@ export class SharedSshManager {
     }
   }
 
+  async execCommand(alias, command, options = {}) {
+    if (typeof command !== 'string' || command.trim() === '') throw new Error('缺少要执行的命令')
+    const rawHost = findNoSecretHost(alias)
+    const kind = rawHost.auth?.kind ?? 'password'
+    if (!['password', 'key', 'agent'].includes(kind)) throw new Error(`主机 ${alias} 不是 SSH 主机，无法执行命令`)
+    const timeoutMs = Math.max(1000, Math.min(300000, Math.trunc(Number(options.timeoutMs ?? 30_000)) || 30_000))
+    const { client } = await openSshClient(alias, rawHost)
+    try {
+      return await new Promise(resolve => {
+        let done = false
+        let stdout = ''
+        let stderr = ''
+        let truncated = false
+        let timedOut = false
+        let timer
+        const finish = (exitCode, signal, extraError) => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve({
+            alias,
+            host: rawHost.host,
+            user: rawHost.user,
+            command,
+            exitCode: exitCode ?? null,
+            signal: signal ?? null,
+            stdout,
+            stderr,
+            truncated,
+            timedOut,
+            ...(extraError ? { error: extraError } : {}),
+          })
+        }
+        const append = (target, chunk) => {
+          if (truncated) return
+          const text = chunk.toString('utf8')
+          if ((target === 'stdout' ? stdout.length : stderr.length) + text.length > 200_000) {
+            truncated = true
+            if (target === 'stdout') stdout += text.slice(0, Math.max(0, 200_000 - stdout.length))
+            else stderr += text.slice(0, Math.max(0, 200_000 - stderr.length))
+            return
+          }
+          if (target === 'stdout') stdout += text
+          else stderr += text
+        }
+        timer = setTimeout(() => {
+          timedOut = true
+          finish(null, null)
+        }, timeoutMs)
+        client.exec(command, (error, stream) => {
+          if (error) { stderr += error.message; finish(null, null, error.message); return }
+          stream.on('data', chunk => append('stdout', chunk))
+          stream.stderr.on('data', chunk => append('stderr', chunk))
+          stream.on('close', (code, signal) => finish(code, signal))
+          stream.on('error', streamError => { stderr += streamError.message; finish(null, null, streamError.message) })
+        })
+      })
+    } finally {
+      try { client.end() } catch { /* closed */ }
+    }
+  }
+
+  async batchExec(aliases, command, options = {}) {
+    if (!Array.isArray(aliases) || aliases.length === 0) throw new Error('请至少选择一台主机')
+    const list = [...new Set(aliases.map(value => String(value).trim()).filter(Boolean))]
+    if (list.length > 64) throw new Error('一次最多批量执行 64 台主机')
+    const results = await Promise.all(list.map(async alias => {
+      try {
+        return { ok: true, ...(await this.execCommand(alias, command, options)) }
+      } catch (error) {
+        return { ok: false, alias, error: error instanceof Error ? error.message : String(error) }
+      }
+    }))
+    return { command, results }
+  }
+
+  async startTunnel(alias, options = {}) {
+    const kind = options.kind === 'remote' ? 'remote' : 'local'
+    const bindAddr = typeof options.bindAddr === 'string' && options.bindAddr.trim() !== '' ? options.bindAddr.trim() : '127.0.0.1'
+    const targetHost = typeof options.targetHost === 'string' && options.targetHost.trim() !== '' ? options.targetHost.trim() : (typeof options.remoteHost === 'string' && options.remoteHost.trim() !== '' ? options.remoteHost.trim() : '127.0.0.1')
+    const targetPort = Number(options.targetPort ?? options.remotePort)
+    const bindPort = Number(options.bindPort)
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) throw new Error('目标端口必须是 1–65535 的整数')
+    if (!Number.isInteger(bindPort) || bindPort < (kind === 'remote' ? 1 : 0) || bindPort > 65535) throw new Error(kind === 'remote' ? '远程监听端口必须是 1–65535 的整数' : '本地监听端口必须是 0–65535 的整数')
+    const { session } = await this.ensureSession(alias)
+    const client = session.client
+    if (!client) throw new Error(`主机 ${alias} 当前未连接，无法创建端口转发`)
+    const id = randomBytes(4).toString('hex')
+    if (kind === 'local') {
+      const server = createServer(socket => {
+        client.forwardOut(bindAddr === '0.0.0.0' || bindAddr === '::' ? '127.0.0.1' : bindAddr, socket.remotePort ?? 0, targetHost, targetPort, (error, channel) => {
+          if (error) { socket.destroy(); return }
+          socket.pipe(channel).pipe(socket)
+          socket.on('error', () => { try { channel.destroy() } catch { /* closed */ } })
+          channel.on('error', () => { try { socket.destroy() } catch { /* closed */ } })
+          channel.on('close', () => { try { socket.destroy() } catch { /* closed */ } })
+          socket.on('close', () => { try { channel.destroy() } catch { /* closed */ } })
+        })
+      })
+      await new Promise((resolve, reject) => {
+        server.once('error', error => reject(new Error(`本地监听 ${bindAddr}:${bindPort} 失败：${error.message}`)))
+        server.listen(bindPort, bindAddr, () => resolve())
+      })
+      const address = server.address()
+      const actualPort = address && typeof address === 'object' ? address.port : bindPort
+      const tunnel = { id, alias, kind, bindAddr, bindPort: actualPort, targetHost, targetPort, server, createdAt: Date.now() }
+      this.tunnels.set(id, tunnel)
+      return this.summarizeTunnel(tunnel)
+    }
+    await new Promise((resolve, reject) => {
+      client.forwardIn(bindAddr, bindPort, error => error ? reject(new Error(`远程监听 ${bindAddr}:${bindPort} 失败：${error.message}`)) : resolve())
+    })
+    const handler = (info, accept) => {
+      if (!info || info.destPort !== bindPort) return
+      let channel
+      try { channel = accept() } catch { return }
+      const socket = createConnection({ host: targetHost, port: targetPort })
+      socket.on('connect', () => { socket.pipe(channel).pipe(socket) })
+      socket.on('error', () => { try { channel.close() } catch { /* closed */ } })
+      channel.on('error', () => { try { socket.destroy() } catch { /* closed */ } })
+      channel.on('close', () => { try { socket.destroy() } catch { /* closed */ } })
+      socket.on('close', () => { try { channel.close() } catch { /* closed */ } })
+    }
+    client.on('tcp connection', handler)
+    const tunnel = { id, alias, kind, bindAddr, bindPort, targetHost, targetPort, client, handler, createdAt: Date.now() }
+    this.tunnels.set(id, tunnel)
+    return this.summarizeTunnel(tunnel)
+  }
+
+  summarizeTunnel(tunnel) {
+    return {
+      id: tunnel.id,
+      alias: tunnel.alias,
+      kind: tunnel.kind,
+      bindAddr: tunnel.bindAddr,
+      bindPort: tunnel.bindPort,
+      targetHost: tunnel.targetHost,
+      targetPort: tunnel.targetPort,
+      createdAt: tunnel.createdAt,
+    }
+  }
+
+  listTunnels() {
+    return [...this.tunnels.values()].map(tunnel => this.summarizeTunnel(tunnel))
+  }
+
+  stopTunnel(id) {
+    const tunnel = this.tunnels.get(id)
+    if (tunnel === undefined) throw new Error(`找不到转发隧道：${id}`)
+    this.tunnels.delete(id)
+    if (tunnel.kind === 'remote') {
+      try { tunnel.client.removeListener('tcp connection', tunnel.handler) } catch { /* ignore */ }
+      try { tunnel.client.unforwardIn(tunnel.bindAddr, tunnel.bindPort, () => {}) } catch { /* ignore */ }
+    } else {
+      try { tunnel.server.close() } catch { /* ignore */ }
+    }
+    return { id, stopped: true }
+  }
+
+  closeTunnelsFor(alias) {
+    for (const tunnel of [...this.tunnels.values()]) {
+      if (tunnel.alias !== alias) continue
+      this.tunnels.delete(tunnel.id)
+      if (tunnel.kind === 'remote') {
+        try { tunnel.client.removeListener('tcp connection', tunnel.handler) } catch { /* ignore */ }
+        try { tunnel.client.unforwardIn(tunnel.bindAddr, tunnel.bindPort, () => {}) } catch { /* ignore */ }
+      } else {
+        try { tunnel.server.close() } catch { /* ignore */ }
+      }
+    }
+  }
+
   async closeSession(alias) {
     const session = this.sessions.get(alias)
     if (session === undefined) return { alias, closed: false }
@@ -1349,6 +2022,7 @@ export class SharedSshManager {
 
   destroySession(session) {
     this.clearReap(session)
+    try { this.closeTunnelsFor(session.alias) } catch { /* ignore */ }
     if (this.sessions.get(session.alias) === session) this.sessions.delete(session.alias)
     session.state = 'exited'
     session.closing = true
@@ -1383,5 +2057,9 @@ export class SharedSshManager {
     this.disposed = true
     for (const session of [...this.sessions.values()]) this.destroySession(session)
     this.sessions.clear()
+    for (const id of [...this.tunnels.keys()]) {
+      try { this.stopTunnel(id) } catch { /* ignore */ }
+    }
+    this.tunnels.clear()
   }
 }

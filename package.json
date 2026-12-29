@@ -1,13 +1,13 @@
 {
   "name": "dsh-shared-ssh",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "type": "module",
   "main": "index.js",
   "icon": "icon.svg",
   "engines": {
     "dsh": ">=0.3.0-rc.3"
   },
-  "description": "DeepSeek Harness 插件：Remote Shared Terminal / 远程共享终端，人与 Agent 共用同一个交互式终端，支持 SSH / Telnet / 串口 Console / 本机终端与 SFTP 文件传输，显示在会话右侧栏。",
+  "description": "DeepSeek Harness 插件：Remote Shared Terminal / 远程共享终端，人与 Agent 共用同一个交互式终端，支持 SSH（含跳板机/代理）/ Telnet / 串口 Console / 本机终端、SFTP 文件管理、SSH 端口转发隧道与多机批量执行，显示在会话右侧栏。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -50,7 +50,8 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "react-dom": "^19.3.1"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.3.0-rc.3",
@@ -80,6 +81,9 @@
     "sftp",
     "telnet",
     "serial-console",
+    "port-forwarding",
+    "ssh-tunnel",
+    "proxy-jump",
     "xterm",
     "shared-terminal"
   ]
