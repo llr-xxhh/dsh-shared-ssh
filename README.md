@@ -2,7 +2,19 @@
 
 DeepSeek Harness 插件：**Remote Shared Terminal / 远程共享终端** —— 人与 Agent 共用同一个交互式终端，支持 **SSH（含 ProxyJump 跳板链 / SOCKS5、HTTP 代理）/ Telnet / 串口 Console / 本机终端**、**SFTP 文件管理**、**SSH 端口转发隧道**与**多机批量执行**。
 
-![共享 SSH 终端：左侧 Agent 对话，右侧同一 PTY 终端，输入输出双方实时可见](docs/images/shared-terminal.png)
+### 界面预览
+
+**共享 SSH 终端**：左侧 Agent 对话，右侧同一 PTY 终端，工具栏含「文件管理」「批量」「端口转发」，输入输出双方实时可见。
+
+![共享 SSH 终端](docs/images/shared-terminal.png)
+
+**远程文件管理（SFTP）**：支持上传文件、上传目录、新建目录、文件与目录下载/打包下载/编辑/删除。
+
+![远程文件管理 SFTP](docs/images/sftp-files.png)
+
+**端口转发隧道**：支持本地转发（local）与远程转发（remote）、监听端口 0 自动分配，活动隧道一目了然。
+
+![端口转发](docs/images/port-forward.png)
 
 - 终端显示在会话**右侧栏**（`sidebar.right` tab），左侧 Harness 对话保留，不会被全屏面板替换。
 - 人与 Agent 操作的是**同一个 PTY 会话**：同一 `cwd`、环境变量、shell 历史、输出与回显；用户在界面上看到的和 Agent 读到的是同一份。
